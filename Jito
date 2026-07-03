@@ -1,0 +1,1875 @@
+"""
+dex_router.py - Cross-pool-type dispatch + flash-loan arbitrage orchestration
+
+This is the ONLY module that needs to know about every pool type at once.
+It dispatches to whichever of unified_raydium.py (amm_v4), unified_cpmm.py,
+unified_clmm.py, unified_meteora.py (damm) or unified_dlmm.py (dlmm) a given
+pool_type string names, and drives the flash-loan arbitrage transactions
+that can mix any of them per hop.
+
+Individual pool-type modules (unified_raydium.py, unified_cpmm.py,
+unified_clmm.py) know nothing about this file or about each other - they
+only depend on dex_common.py. console.py should import the generic
+dispatch + arbitrage functions from here, and the pool-type buy/sell
+classes (amm_v4, cpmm, clmm) directly from their own modules.
+
+Usage:
+    python dex_router.py                           # dry-run test
+    python console.py                              # interactive CLI
+    from dex_router import run_flash_loan_arbitrage, run_flash_loan_arbitrage_3hop
+    from dex_router import fetch_pool_keys_generic, quote_hop_generic, make_swap_instruction_generic
+"""
+
+import json
+from typing import Optional as _Optional
+from solana.rpc.commitment import Processed as _Processed
+from solders.pubkey import Pubkey  # type: ignore
+from solders.instruction import AccountMeta, Instruction  # type: ignore
+
+from dex_common import (
+    _config, DIRECTION, RPC,
+    TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
+    WSOL, USDC_MINT,
+    confirm_txn, compute_unit_price_for,
+    get_cached_blockhash,
+    get_rr_client, use_client,
+    log_trace,
+)
+import ix_template_cache
+
+from unified_raydium import (
+    AmmV4PoolKeys, fetch_amm_v4_pool_keys, make_amm_v4_swap_instruction,
+    _get_amm_v4_raw_reserves, _quote_hop,
+)
+from unified_cpmm import (
+    CpmmPoolKeys, fetch_cpmm_pool_keys, make_cpmm_swap_instruction,
+    _get_cpmm_raw_reserves, _quote_hop_cpmm,
+)
+from unified_clmm import (
+    ClmmPoolKeys, fetch_clmm_pool_keys, clmm_quote_amount_out,
+    make_clmm_swap_instruction, estimate_clmm_tick_array_count,
+)
+
+# =========================================================================
+# Flash-loan bridge: ALT loading, ix (de)serialization, flash_loan_ix.js call, round-trip estimate
+# =========================================================================
+
+# Section 8 - Flash Loan Arbitrage (pure Python)
+# ═══════════════════════════════════════════════════════════════════════
+
+import subprocess
+import os
+import sys
+import base64
+import csv
+import random
+import time
+from datetime import datetime as _datetime
+from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED as _FIRST_COMPLETED, wait as _wait_futures
+import urllib.request as _urllib_request
+
+try:
+    import node_bridge_client as _bridge
+except ImportError:
+    _bridge = None
+
+# Small shared pool for overlapping independent RPC/bridge calls within a single
+# trade (pool-key fetches, flash-loan-ix fetch, ATA existence checks, balance
+# lookups). This does NOT change any pool-type-specific fetch/quote/
+# instruction-building logic - it only lets already-independent I/O calls run
+# concurrently instead of strictly back-to-back. Sized generously since each
+# worker can now be handed its own Helius key (see _submit_rotated below), so
+# there's no benefit to keeping this small "to be polite to one API key".
+_IO_POOL = _ThreadPoolExecutor(max_workers=16, thread_name_prefix="dex_router_io")
+
+
+def _submit_rotated(fn, *args, **kwargs):
+    """Like `_IO_POOL.submit(fn, *args, **kwargs)`, but the submitted call
+    runs under a distinct, round-robined Helius key (see dex_common.py's
+    get_rr_client()/use_client()) for its entire duration. Any code inside
+    `fn` that reads `_config.client` (fetch_pool_keys_generic, quote_hop_generic,
+    get_account_info, get_token_account_balance, etc.) transparently picks up
+    that rotated client via a thread-local override - no pool-type module
+    needed to change. This is what makes the parallel I/O below actually run
+    at full throughput across multiple keys instead of several threads
+    contending for one key's rate limit."""
+    client = get_rr_client()
+
+    def _wrapped():
+        with use_client(client):
+            return fn(*args, **kwargs)
+
+    return _IO_POOL.submit(_wrapped)
+
+# ── Jito Block Engine bundle send path (MANDATORY - no plain-RPC fallback) ──
+# Every trade is submitted EXCLUSIVELY as a genuine Jito Bundle: a small SOL
+# tip instruction (to one of Jito's 8 fixed tip accounts) is folded into the
+# SAME atomic arbitrage transaction (see _jito_tip_ix() below and its use in
+# run_flash_loan_arbitrage[_3hop]), and the whole signed transaction is
+# submitted via Jito's sendBundle RPC method (as a 1-tx bundle - sendBundle
+# accepts up to 5). This is the user's explicit choice: if JITO_BLOCK_ENGINE_URL
+# isn't configured, or the bundle submission call itself fails, the trade is
+# NOT sent any other way - see send_transaction_fast() below, which raises
+# rather than falling back to plain RPC.
+#
+# Putting the tip INSIDE the arbitrage transaction (rather than as a separate
+# tip tx in the bundle) is Jito's own recommended pattern: if the arb tx
+# fails, the whole transaction fails atomically and the tip is never paid -
+# there's no risk of paying a tip for a trade that didn't execute.
+#
+# Bundle landing is still confirmed via the existing confirm_txn(txn_sig)
+# path further down (regular getSignatureStatuses) - a transaction landed via
+# a bundle still gets a normal on-chain signature, so no separate
+# getBundleStatuses polling is needed just to know if it landed. bundle_id is
+# only used here for a diagnostic Jito Explorer link in the trade log.
+JITO_BLOCK_ENGINE_URL = os.environ.get("JITO_BLOCK_ENGINE_URL", "https://mainnet.block-engine.jito.wtf").strip()
+JITO_UUID = os.environ.get("JITO_UUID", "").strip()  # optional auth UUID for higher rate limits
+
+# Jito's 8 tip accounts - fixed/constant, per Jito's docs (getTipAccounts
+# returns this same list; hardcoded here to avoid an extra RPC round trip on
+# every single trade). Pick one at random per trade to spread load, per
+# Jito's own guidance ("ideally select one of the accounts at random to
+# reduce contention").
+JITO_TIP_ACCOUNTS = [
+    "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+    "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+    "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+    "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+    "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+    "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+    "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+    "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+]
+
+# Fixed tip size in lamports, set once via env var (user's explicit choice
+# over a dynamic tip-floor-tracking approach - simple and predictable cost
+# per trade). Jito's network minimum is 1000 lamports; default here is well
+# above that floor to have a realistic shot at being selected in the auction,
+# while still being negligible next to typical trade sizes. Override with
+# JITO_TIP_LAMPORTS in the environment.
+JITO_TIP_LAMPORTS = int(os.environ.get("JITO_TIP_LAMPORTS", "10000").strip() or "10000")
+
+
+def _jito_tip_ix(payer_pubkey: Pubkey) -> "_Optional[Instruction]":
+    """Build a plain SOL transfer instruction paying the Jito tip, to a
+    randomly chosen tip account. Returns None if Jito isn't configured (no
+    tip needed - the transaction is being sent via plain RPC instead).
+
+    This instruction gets appended to the SAME instructions list as the rest
+    of the arbitrage transaction (flash borrow/swaps/payback) in
+    run_flash_loan_arbitrage[_3hop] - not sent as a separate transaction -
+    per Jito's guidance to keep the tip inside the MEV transaction itself so
+    a failed trade never pays a tip.
+    """
+    if not JITO_BLOCK_ENGINE_URL:
+        return None
+    tip_account = Pubkey.from_string(random.choice(JITO_TIP_ACCOUNTS))
+    return system_transfer(SystemTransferParams(
+        from_pubkey=payer_pubkey, to_pubkey=tip_account, lamports=JITO_TIP_LAMPORTS,
+    ))
+
+
+def _send_bundle_via_jito(raw_txn_b64: str) -> "_Optional[str]":
+    """Submit a single signed transaction to the Jito Block Engine as a
+    1-transaction bundle via sendBundle. Returns the bundle_id on success
+    (used only for a diagnostic Jito Explorer link), or None on any failure -
+    callers must fall back to a plain RPC send if this returns None, since a
+    failed bundle submission means the transaction was never sent anywhere.
+    """
+    if not JITO_BLOCK_ENGINE_URL:
+        return None
+    url = f"{JITO_BLOCK_ENGINE_URL.rstrip('/')}/api/v1/bundles"
+    if JITO_UUID:
+        url = f"{url}?uuid={JITO_UUID}"
+    payload = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "sendBundle",
+        "params": [[raw_txn_b64], {"encoding": "base64"}],
+    }).encode("utf-8")
+    req = _urllib_request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+    try:
+        with _urllib_request.urlopen(req, timeout=5) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        return body.get("result") or None
+    except Exception:
+        return None
+
+
+# ── Wall-clock timestamps on the trade-log console output ───────────────
+# _stage_times (below) already measures RELATIVE elapsed time between
+# stages, which is what _print_timing_breakdown's "+X ms" figures are for.
+# What that doesn't answer is "what time was it, on the clock, when THIS
+# specific quote/swap-estimate line was printed" - useful after the fact for
+# lining a run up against exchange charts, other logs, or simply confirming
+# a quote wasn't stale by the time it was acted on. _ts() gives a wall-clock
+# HH:MM:SS.mmm stamp; _p() is a drop-in replacement for print() that tags
+# every line in the two arbitrage functions below with one, while preserving
+# any leading blank line(s) a caller passed (many calls here use a leading
+# "\n" purely for console spacing before a new numbered step - moving the
+# timestamp tag after that blank line instead of before it keeps the same
+# visual spacing rather than printing "\n[12:34:56.789] ...").
+def _ts() -> str:
+    return _datetime.now().strftime("%H:%M:%S.%f")[:-3]
+
+
+def _p(msg: str = "", **kwargs) -> None:
+    lead = ""
+    while msg.startswith("\n"):
+        lead += "\n"
+        msg = msg[1:]
+    print(f"{lead}[{_ts()}] {msg}", **kwargs)
+
+
+def _print_interface_estimate(interface_estimate: "_Optional[dict]") -> None:
+    """Prints the Interface's PRE-TRADE estimate (the numbers that were
+    displayed on-screen and drove the decision to fire this trade) right at
+    the top of the trade log, timestamped like everything else here - so the
+    real, on-chain-quoted numbers computed further down in this same log
+    (Swap 1/2/3, Returned/Repayment/Profit) can be compared directly against
+    what the Interface predicted at dispatch time, and any gap between the
+    two (stale quote, price movement between detection and execution, a
+    fee this estimate didn't know about yet, etc.) is visible in one place
+    instead of having to cross-reference the browser separately. Purely
+    informational - has zero effect on trade logic. Silently does nothing if
+    the caller didn't provide one (e.g. this function invoked directly/
+    manually rather than via the Interface's execute button).
+    """
+    if not interface_estimate:
+        return
+    borrow_asset = interface_estimate.get("borrow_asset", "SOL")
+    _p("Interface estimate (at dispatch time):")
+    diff_pct = interface_estimate.get("price_diff_pct")
+    if diff_pct is not None:
+        _p(f"   Price diff:      {diff_pct:.2f}%")
+    entry = interface_estimate.get("opt_entry_sol")
+    if entry is not None:
+        _p(f"   Est. entry:      {entry:.6f} {borrow_asset}")
+    profit = interface_estimate.get("opt_profit_sol")
+    if profit is not None:
+        _p(f"   Est. profit:     {profit:.8f} {borrow_asset}")
+    fee_pct = interface_estimate.get("total_fee_pct")
+    fee_cost = interface_estimate.get("total_fee_cost")
+    if fee_pct is not None:
+        fee_cost_str = f" ({fee_cost:.8f} {borrow_asset})" if fee_cost is not None else ""
+        _p(f"   Est. total fees: {fee_pct:.2f}%{fee_cost_str}")
+    _p()
+
+
+_TIMING_STAGE_ORDER = [
+    "pools_fetched_and_quoted",
+    "flash_loan_ix_ready",
+    "ata_setup_done",
+    "alt_loaded",
+    "blockhash_ready",
+    "tx_compiled_and_signed",
+    "tx_sent",
+    "tx_confirmed",
+]
+
+_TIMING_STAGE_LABELS = {
+    "pools_fetched_and_quoted": "Pool key fetch(es) + quoting",
+    "flash_loan_ix_ready":      "Flash-loan ix (bridge/subprocess, overlapped w/ above)",
+    "ata_setup_done":           "ATA setup (no RPC - static WSOL/USDC ATA, always-create other)",
+    "alt_loaded":               "ALT lookup (in-memory CSV cache - no RPC)",
+    "blockhash_ready":          "Blockhash (cached, background-refreshed)",
+    "tx_compiled_and_signed":   "Compile + sign transaction",
+    "tx_sent":                  "Send (Jito bundle - exclusive send path, no fallback)",
+    "tx_confirmed":             "Confirm on-chain (bound by Solana slot time)",
+}
+
+
+def _print_timing_breakdown(stage_times: dict) -> None:
+    """Print a real, measured per-stage timing breakdown for THIS run. These
+    are actual wall-clock deltas from this execution, not a claimed/assumed
+    figure - they'll vary with RPC latency, network conditions, and whichever
+    machine this runs on. The 'ready to send' cumulative time (through
+    tx_compiled_and_signed) is the part actually addressable by code changes;
+    everything from tx_sent onward is bound by real network RTT + Solana
+    validator/slot timing, which no amount of local optimization removes.
+    """
+    print("\n11. Timing breakdown (this run, measured):")
+    prev = 0.0
+    for stage in _TIMING_STAGE_ORDER:
+        if stage not in stage_times:
+            continue
+        t = stage_times[stage]
+        delta_ms = (t - prev) * 1000
+        cum_ms = t * 1000
+        print(f"    {_TIMING_STAGE_LABELS[stage]:<55} +{delta_ms:8.2f} ms   (cumulative {cum_ms:8.2f} ms)")
+        prev = t
+    if "tx_compiled_and_signed" in stage_times:
+        print(f"    -> Signed tx ready to send: {stage_times['tx_compiled_and_signed']*1000:.2f} ms "
+              f"from function entry (this is the portion under our control)")
+    if "tx_confirmed" in stage_times:
+        print(f"    -> Full round trip incl. confirmation: {stage_times['tx_confirmed']*1000:.2f} ms "
+              f"(includes real network RTT + Solana slot time - not further reducible by code)")
+
+
+def send_transaction_fast(txn) -> tuple:
+    """Submit a signed VersionedTransaction exclusively via a Jito Bundle.
+    There is deliberately NO plain-RPC fallback (the user's explicit choice):
+    if Jito isn't configured, or the bundle submission itself fails, this
+    raises rather than silently sending the transaction any other way.
+
+    The transaction must already include the Jito tip instruction (see
+    _jito_tip_ix() and its call site in run_flash_loan_arbitrage[_3hop])
+    before being passed here - sendBundle has no separate tip parameter, the
+    tip has to already be baked into the signed transaction.
+
+    Returns (signature, bundle_id) on success. The signature is derived
+    directly from the signed transaction itself (txn.signatures[0]) rather
+    than from whatever the send call echoes back, since it's identical
+    either way and confirm_txn() needs it regardless.
+
+    Raises RuntimeError if JITO_BLOCK_ENGINE_URL is unset, or if the bundle
+    submission call itself fails (network error, Jito down, etc. - NOT the
+    same as "the bundle didn't land on-chain", which is a normal outcome
+    checked later, separately, via confirm_txn).
+    """
+    if not JITO_BLOCK_ENGINE_URL:
+        raise RuntimeError(
+            "send_transaction_fast: JITO_BLOCK_ENGINE_URL is not configured. "
+            "This build sends exclusively via Jito Bundles with no plain-RPC "
+            "fallback - set JITO_BLOCK_ENGINE_URL to send trades."
+        )
+
+    txn_sig = str(txn.signatures[0])
+    raw_b64 = base64.b64encode(bytes(txn)).decode("utf-8")
+
+    bundle_id = _send_bundle_via_jito(raw_b64)
+    if not bundle_id:
+        raise RuntimeError(
+            "send_transaction_fast: Jito bundle submission failed - the "
+            "transaction was NOT sent anywhere (no plain-RPC fallback, per "
+            "configuration)."
+        )
+    return txn_sig, bundle_id
+
+from solders.system_program import (
+    create_account_with_seed, CreateAccountWithSeedParams,
+    transfer as system_transfer, TransferParams as SystemTransferParams,
+)
+from solders.compute_budget import set_compute_unit_limit, set_compute_unit_price
+from solders.address_lookup_table_account import (  # type: ignore
+    AddressLookupTable,
+    AddressLookupTableAccount,
+)
+
+# spl.token instructions for token operations
+from spl.token.instructions import (
+    CloseAccountParams,
+    InitializeAccountParams,
+    SyncNativeParams,
+    TransferParams,
+    close_account,
+    initialize_account,
+    sync_native,
+    transfer,
+)
+
+
+JUP_LEND_PROGRAM = Pubkey.from_string("jupgfSgfuAXv4B6R2Uxu85Z1qdzgju79s6MfZekN6XS")
+
+ALT_STATUS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "alt_status.json")
+
+# ── ALT data: loaded from a local CSV snapshot, once, at import time ────────
+# Previously load_alt_accounts() made one get_account_info() RPC call PER ALT
+# on EVERY trade, just to re-read a table's contents - wasted round trips,
+# since ALT contents are append-only and these particular tables are long
+# since finalized. The user supplied a full local snapshot of every address
+# each ALT contains (ALT_Tables.csv, two columns: Address, Account - "Account"
+# is the ALT's own pubkey, "Address" is one address stored inside it), so the
+# whole lookup-table set can be reconstructed in memory with zero RPC calls.
+ALT_CSV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ALT_Tables.csv")
+
+
+def _load_alt_accounts_from_csv(csv_path: str = None) -> list:
+    """Build every AddressLookupTableAccount directly from the local
+    ALT_Tables.csv snapshot - no RPC calls, no on-chain fetch/deserialize.
+
+    Groups the CSV's rows by the "Account" column (the ALT's own pubkey) and
+    reconstructs each ALT's full .addresses list from the "Address" column
+    rows that share it. This is exactly the same shape load_alt_accounts()
+    used to build from an on-chain get_account_info() + AddressLookupTable.
+    deserialize() call - the only difference is the data comes from disk
+    instead of the chain.
+
+    Returns [] (and prints a warning) if the CSV can't be read, so callers
+    can gracefully fall back to compiling without a lookup table. A single
+    malformed ALT pubkey/address in the CSV is skipped (with a warning)
+    rather than aborting the whole load.
+
+    NOTE: if an ALT gets new addresses appended on-chain after this CSV
+    snapshot was taken, this can't know about them - worst case, an address
+    added since the snapshot just doesn't get the ALT-lookup size savings for
+    that one swap (it's still included as a static account in the compiled
+    transaction), it can never produce a wrong or broken transaction.
+    """
+    path = csv_path or ALT_CSV_PATH
+    try:
+        with open(path, "r", newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+    except FileNotFoundError as e:
+        print(f"  WARNING: Could not read ALT CSV ({path}): {e}")
+        return []
+
+    by_account = {}
+    for row in rows:
+        addr_str = (row.get("Address") or "").strip()
+        account_str = (row.get("Account") or "").strip()
+        if not addr_str or not account_str:
+            continue
+        by_account.setdefault(account_str, []).append(addr_str)
+
+    if not by_account:
+        print(f"  WARNING: No usable rows found in ALT CSV ({path}).")
+        return []
+
+    accounts = []
+    for account_str, addr_strs in by_account.items():
+        try:
+            key = Pubkey.from_string(account_str)
+            addresses = [Pubkey.from_string(a) for a in addr_strs]
+            accounts.append(AddressLookupTableAccount(key=key, addresses=addresses))
+        except Exception as e:
+            print(f"  WARNING: Failed to parse ALT {account_str} from CSV: {e}")
+            continue
+
+    return accounts
+
+
+# Loaded exactly once, here, at module import time - NOT lazily on first
+# trade and NOT re-read per trade. Every call to load_alt_accounts() below
+# just hands back this same already-parsed, in-memory list.
+_ALT_ACCOUNTS_CACHE = _load_alt_accounts_from_csv()
+
+
+def load_alt_accounts(alt_status_path: str = None) -> list:
+    """Returns the ALT accounts loaded from ALT_Tables.csv at import time
+    (see _load_alt_accounts_from_csv() above) - zero RPC calls, zero disk
+    I/O per call. The `alt_status_path` parameter is accepted only for
+    backward compatibility with existing call sites; it's no longer used,
+    since ALT data now comes from the local CSV snapshot rather than
+    alt_status.json / an on-chain fetch.
+    """
+    return _ALT_ACCOUNTS_CACHE
+
+
+def load_alt_account(alt_status_path: str = None) -> "_Optional[AddressLookupTableAccount]":
+    """Backward-compatible single-ALT accessor - returns the first loaded ALT, if any."""
+    accounts = load_alt_accounts(alt_status_path)
+    return accounts[0] if accounts else None
+
+
+def _serialize_ix_from_json(ix_dict) -> Instruction:
+    """Reconstruct a solders Instruction from a JSON dict."""
+    program_id = Pubkey.from_string(ix_dict["programId"])
+    data = base64.b64decode(ix_dict["data"])
+    keys = [
+        AccountMeta(Pubkey.from_string(k["pubkey"]), k["isSigner"], k["isWritable"])
+        for k in ix_dict["keys"]
+    ]
+    return Instruction(program_id, data, keys)
+
+
+# ── Known static ATAs for this wallet ───────────────────────────────────────
+# This wallet's WSOL and USDC associated token accounts are permanent and
+# already created - every flash-loan borrow_mint is always one of these two
+# (see _borrow_decimals below), and every 3-hop route's middle_mint is always
+# the OTHER one of the two. Hardcoding both removes a get_account_info() RPC
+# round trip per trade for each of them (previously done to check existence
+# before deciding whether to add a create instruction) - they're never
+# missing and never need creating, so there's nothing to check.
+KNOWN_WSOL_ATA = Pubkey.from_string("ELZtj3tzQyk4QkRrD287gY3FvwwdWd9J1eiGgUtisjoL")
+KNOWN_USDC_ATA = Pubkey.from_string("B6xwZbGuhcH6YNMhZsnd6H77FEHqCkkrzgvqKw5RqLKG")
+
+
+def _known_static_ata(mint: Pubkey) -> "_Optional[Pubkey]":
+    """Returns this wallet's permanent ATA for WSOL/USDC with zero RPC calls,
+    or None if `mint` is neither (an arbitrary/newly-migrated token, which
+    always needs its own ATA created fresh - see call sites)."""
+    if mint == WSOL:
+        return KNOWN_WSOL_ATA
+    if mint == USDC_MINT:
+        return KNOWN_USDC_ATA
+    return None
+
+
+def _borrow_decimals(borrow_mint: Pubkey) -> int:
+    """Return the decimal count for a known flash-loan asset."""
+    if borrow_mint == USDC_MINT:
+        return 6
+    return 9  # WSOL / default
+
+
+def _call_flash_loan_ix_js(
+    borrow_raw: int,
+    signer_pubkey: str,
+    borrow_mint: Pubkey = WSOL,
+    borrow_decimals: int = 9,
+) -> dict:
+    """Call flash_loan_ix.js via subprocess to get borrow/payback instructions.
+
+    Args:
+        borrow_raw: Borrow amount in smallest token unit (lamports for SOL,
+                    micro-USDC for USDC, etc.)
+        signer_pubkey: Base58 pubkey of the borrower.
+        borrow_mint: Mint of the token being borrowed.
+        borrow_decimals: Decimal places of borrow_mint (9 for WSOL, 6 for USDC).
+
+    Returns dict with 'borrowIx', 'paybackIx' (JSON dicts), and 'paybackRaw' (int).
+
+    Fast path: if bridge_daemon.mjs is running (started once by
+    ws_trade_engine.py, not per trade), this is answered by an already-warm
+    Node process over a local socket -- no ~100-500ms Node cold start. Falls
+    back to the original subprocess.run() below if the daemon isn't
+    reachable, so this works identically whether or not the daemon happens
+    to be up (e.g. running unified_*.py scripts standalone for testing).
+    """
+    if _bridge is not None:
+        try:
+            return _bridge.get_flash_loan_ix(borrow_raw, signer_pubkey, str(borrow_mint), borrow_decimals)
+        except _bridge.BridgeUnavailable:
+            pass  # daemon not running -- fall through to subprocess below
+
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    ix_script = os.path.join(script_dir, "flash_loan_ix.js")
+
+    if not os.path.isfile(ix_script):
+        raise FileNotFoundError(f"flash_loan_ix.js not found at {ix_script}")
+
+    env = os.environ.copy()
+    env["BORROW_AMOUNT"] = str(borrow_raw / (10 ** borrow_decimals))
+    env["ASSET"] = str(borrow_mint)
+    env["DECIMALS"] = str(borrow_decimals)
+    env["SIGNER"] = signer_pubkey
+    env["RPC_URL"] = RPC
+    env["MARKET"] = "main"
+
+    result = subprocess.run(
+        ["node", ix_script],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=script_dir,
+        timeout=30,
+    )
+
+    if result.returncode != 0:
+        stderr = result.stderr.strip()
+        raise RuntimeError(f"flash_loan_ix.js failed: {stderr}")
+
+    return json.loads(result.stdout.strip())
+
+
+def _estimate_round_trip(
+    borrow_sol: float,
+    base_reserve: float,
+    quote_reserve: float,
+    is_base_wsol: bool,
+    fee_pct: float = 0.25,
+) -> tuple[float, float]:
+    """Estimate round-trip outcome: borrow SOL -> USDC -> SOL.
+
+    Returns (usdc_out, sol_out) in display units.
+    """
+    def sol_for_tokens(sol_amount, base_res, quote_res, fee):
+        effective = sol_amount * (1 - fee / 100)
+        k = base_res * quote_res
+        return base_res - (k / (quote_res + effective))
+
+    def tokens_for_sol(token_amount, base_res, quote_res, fee):
+        effective = token_amount * (1 - fee / 100)
+        k = base_res * quote_res
+        return quote_res - (k / (base_res + effective))
+
+    if is_base_wsol:
+        # base = WSOL, quote = USDC
+        usdc_out = sol_for_tokens(borrow_sol, base_reserve, quote_reserve, fee_pct)
+        # Post-swap 1
+        eff = borrow_sol * (1 - fee_pct / 100)
+        k = base_reserve * quote_reserve
+        new_base = k / (quote_reserve + eff)
+        new_quote = quote_reserve + usdc_out
+        sol_out = sol_for_tokens(usdc_out, new_quote, new_base, fee_pct)
+    else:
+        # base = USDC, quote = WSOL
+        usdc_out = tokens_for_sol(borrow_sol, quote_reserve, base_reserve, fee_pct)
+        eff = borrow_sol * (1 - fee_pct / 100)
+        k = base_reserve * quote_reserve
+        new_quote = k / (base_reserve + eff)
+        new_base = base_reserve + usdc_out
+        sol_out = tokens_for_sol(usdc_out, new_quote, new_base, fee_pct)
+
+    return usdc_out, sol_out
+
+
+
+
+# =========================================================================
+# Generic per-pool-type dispatch (lets a single arbitrage chain mix amm_v4 / cpmm / clmm / damm / dlmm pools, one pool_type choice per leg)
+# =========================================================================
+
+def _ensure_meteora():
+    """Lazy-import check: raises RuntimeError if unified_meteora.py is missing."""
+    try:
+        import unified_meteora  # noqa: F401
+    except ImportError:
+        raise RuntimeError(
+            "unified_meteora.py not found. 'damm' pool type requires this "
+            "file in the same directory as unified_raydium.py."
+        )
+
+
+def _ensure_damm_v2():
+    """Lazy-import check: raises RuntimeError if unified_meteora_damm_v2.py is missing."""
+    try:
+        import unified_meteora_damm_v2  # noqa: F401
+    except ImportError:
+        raise RuntimeError(
+            "unified_meteora_damm_v2.py not found. 'damm_v2' pool type requires "
+            "this file in the same directory as unified_raydium.py."
+        )
+
+
+def _ensure_pump_swap():
+    """Lazy-import check: raises RuntimeError if unified_pump_swap.py is missing."""
+    try:
+        import unified_pump_swap  # noqa: F401
+    except ImportError:
+        raise RuntimeError(
+            "unified_pump_swap.py not found. 'pump_swap' pool type requires "
+            "this file in the same directory as unified_raydium.py."
+        )
+
+
+def fetch_pool_keys_generic(pool_type: str, pool_id: str):
+    """Fetch pool keys for pool_type in {'amm_v4', 'cpmm', 'clmm', 'damm',
+    'damm_v2', 'dlmm', 'pump_swap'}.
+
+    For damm_v2/dlmm, this first does a local (no-RPC) read of the
+    pool_cache/<protocol>/<pool_id>.json file that pool_cache.py wrote the
+    moment the Runner first detected this pool (see Unified_Architecture.py's
+    _cache_pool_details), and passes it into the fetch function so it can
+    skip RPC round trips for fields that are provably static for a pool's
+    whole lifetime (decimals, bitmap-extension existence) - see the
+    static_cache docstrings on fetch_dlmm_pool_keys / fetch_damm_v2_pool_keys
+    for exactly what is and isn't safe to trust from this cache. A cache miss
+    (new pool, Runner hasn't written it yet, or cache dir wiped) is always a
+    safe no-op fallback to the original full live fetch - nothing here can
+    make a trade use stale/wrong data, it only ever skips REDUNDANT reads of
+    values that cannot change.
+    """
+    pool_type = pool_type.lower()
+    if pool_type == "amm_v4":
+        return fetch_amm_v4_pool_keys(pool_id)
+    elif pool_type == "cpmm":
+        return fetch_cpmm_pool_keys(pool_id)
+    elif pool_type == "clmm":
+        return fetch_clmm_pool_keys(pool_id)
+    elif pool_type == "damm":
+        _ensure_meteora()
+        from unified_meteora import fetch_damm_pool_keys as _fd
+        return _fd(pool_id)
+    elif pool_type == "damm_v2":
+        _ensure_damm_v2()
+        from unified_meteora_damm_v2 import fetch_damm_v2_pool_keys as _fd2
+        from pool_cache import load_cached_pool
+        static_cache = load_cached_pool("damm_v2", pool_id)
+        return _fd2(pool_id, static_cache=static_cache)
+    elif pool_type == "dlmm":
+        from unified_dlmm import fetch_dlmm_pool_keys as _fdll
+        from pool_cache import load_cached_pool
+        static_cache = load_cached_pool("dlmm", pool_id)
+        return _fdll(pool_id, static_cache=static_cache)
+    elif pool_type == "pump_swap":
+        _ensure_pump_swap()
+        from unified_pump_swap import fetch_pumpswap_pool_keys as _fps
+        return _fps(pool_id)
+    raise ValueError(
+        f"Unknown pool_type: {pool_type!r} (expected 'amm_v4', 'cpmm', 'clmm', "
+        f"'damm', 'damm_v2', 'dlmm', 'pump_swap')"
+    )
+
+
+def pool_mints_generic(pool_type: str, pk) -> set:
+    """The pool's two mints, as a set - used for arbitrage-chain validation."""
+    pool_type = pool_type.lower()
+    if pool_type == "amm_v4":
+        return {pk.base_mint, pk.quote_mint}
+    elif pool_type == "cpmm":
+        return {pk.token_0_mint, pk.token_1_mint}
+    elif pool_type == "clmm":
+        return {pk.token_mint_0, pk.token_mint_1}
+    elif pool_type == "damm":
+        return {pk.token_a_mint, pk.token_b_mint}
+    elif pool_type == "damm_v2":
+        return {pk.token_a_mint, pk.token_b_mint}
+    elif pool_type == "dlmm":
+        return {pk.token_x_mint, pk.token_y_mint}
+    elif pool_type == "pump_swap":
+        return {pk.base_mint, pk.quote_mint}
+    raise ValueError(f"Unknown pool_type: {pool_type!r}")
+
+
+def mint_decimals_generic(pool_type: str, pk, mint: Pubkey) -> int:
+    """Decimals of `mint` within this pool (mint must be one of the pool's two)."""
+    pool_type = pool_type.lower()
+    if pool_type == "amm_v4":
+        return pk.base_decimals if mint == pk.base_mint else pk.quote_decimals
+    elif pool_type == "cpmm":
+        return pk.mint_0_decimals if mint == pk.token_0_mint else pk.mint_1_decimals
+    elif pool_type == "clmm":
+        return pk.mint_decimals_0 if mint == pk.token_mint_0 else pk.mint_decimals_1
+    elif pool_type == "damm":
+        if mint == pk.token_a_mint:
+            return pk.decimals_a
+        return pk.decimals_b
+    elif pool_type == "damm_v2":
+        return pk.decimals_a if mint == pk.token_a_mint else pk.decimals_b
+    elif pool_type == "dlmm":
+        return pk.decimal_x if mint == pk.token_x_mint else pk.decimal_y
+    elif pool_type == "pump_swap":
+        return pk.base_decimals if mint == pk.base_mint else pk.quote_decimals
+    raise ValueError(f"Unknown pool_type: {pool_type!r}")
+
+
+def token_program_for_mint_generic(pool_type: str, pk, mint: Pubkey) -> Pubkey:
+    """The SPL Token / Token-2022 program that owns `mint` in this pool.
+    amm_v4 pools predate Token-2022, so they're always the legacy program.
+    DAMM pools currently use the legacy SPL Token program."""
+    pool_type = pool_type.lower()
+    if pool_type == "amm_v4":
+        return TOKEN_PROGRAM_ID
+    elif pool_type == "cpmm":
+        return pk.token_0_program if mint == pk.token_0_mint else pk.token_1_program
+    elif pool_type == "clmm":
+        return pk.token_program_0 if mint == pk.token_mint_0 else pk.token_program_1
+    elif pool_type == "damm":
+        return TOKEN_PROGRAM_ID
+    elif pool_type == "damm_v2":
+        return pk.token_a_program if mint == pk.token_a_mint else pk.token_b_program
+    elif pool_type == "dlmm":
+        return pk.token_x_program if mint == pk.token_x_mint else pk.token_y_program
+    elif pool_type == "pump_swap":
+        return pk.base_token_program if mint == pk.base_mint else pk.quote_token_program
+    raise ValueError(f"Unknown pool_type: {pool_type!r}")
+
+
+def quote_hop_generic(
+    pool_type: str,
+    pk,
+    mint_in: Pubkey,
+    amount_in: float,
+    fee_pct: float = 0.25,
+) -> tuple:
+    """Quote a single swap leg, dispatching by pool_type. Returns
+    (amount_out, out_mint, out_decimals) for amm_v4 / cpmm / clmm / damm alike.
+    fee_pct is ignored for clmm and damm - they read on-chain fee rates."""
+    pool_type = pool_type.lower()
+    if pool_type == "amm_v4":
+        return _quote_hop(pk, mint_in, amount_in, fee_pct)
+    elif pool_type == "cpmm":
+        return _quote_hop_cpmm(pk, mint_in, amount_in, fee_pct)
+    elif pool_type == "clmm":
+        return clmm_quote_amount_out(pk, mint_in, amount_in)
+    elif pool_type == "damm":
+        _ensure_meteora()
+        from unified_meteora import _quote_hop_damm
+        return _quote_hop_damm(pk, mint_in, amount_in)
+    elif pool_type == "damm_v2":
+        _ensure_damm_v2()
+        from unified_meteora_damm_v2 import damm_v2_quote
+        return damm_v2_quote(pk, mint_in, amount_in)
+    elif pool_type == "dlmm":
+        import unified_dlmm as _dll
+        swap_for_y = pk.token_x_mint == mint_in
+        decimals = pk.decimal_x if swap_for_y else pk.decimal_y
+        raw_amount = int(amount_in * (10 ** decimals))
+        pool_state = pk.pool_state
+        if pool_state is None:
+            raise RuntimeError(f"DLMM pool keys missing pool_state for {pk.address}")
+        bin_arrays, _ = _dll.fetch_bin_arrays_for_swap(pk.address, pool_state, swap_for_y)
+        quote = _dll.swap_quote(
+            pool_state, bin_arrays, _dll.BN(raw_amount), swap_for_y, 100, is_partial_fill=True
+        )
+        out_dec = pk.decimal_y if swap_for_y else pk.decimal_x
+        out_amount = quote['outAmount'].v / (10 ** out_dec)
+        return (out_amount, pk.token_y_mint if swap_for_y else pk.token_x_mint, out_dec)
+    elif pool_type == "pump_swap":
+        # Ignore the caller-supplied fee_pct (same as clmm/damm/damm_v2 above)
+        # - use the pool's own real fee, resolved from PumpSwap's on-chain
+        # FeeConfig by fetch_pumpswap_pool_keys().
+        _ensure_pump_swap()
+        from unified_pump_swap import _quote_hop_pumpswap
+        return _quote_hop_pumpswap(pk, mint_in, amount_in, getattr(pk, "fee_pct", 1.25))
+    raise ValueError(f"Unknown pool_type: {pool_type!r}")
+
+
+def make_swap_instruction_generic(
+    pool_type: str,
+    pk,
+    amount_in: int,
+    minimum_amount_out: int,
+    token_account_in: Pubkey,
+    token_account_out: Pubkey,
+    owner: Pubkey,
+    mint_in: Pubkey,
+) -> Instruction:
+    """Build a swap instruction, dispatching by pool_type. mint_in determines
+    swap direction (DIRECTION.BUY/SELL for cpmm, zero_for_one for clmm,
+    implicit via protocol_token_fee for damm)."""
+    pool_type = pool_type.lower()
+    if pool_type == "amm_v4":
+        return make_amm_v4_swap_instruction(
+            amount_in, minimum_amount_out, token_account_in, token_account_out, pk, owner
+        )
+    elif pool_type == "cpmm":
+        action = DIRECTION.BUY if mint_in == pk.token_0_mint else DIRECTION.SELL
+        return make_cpmm_swap_instruction(
+            amount_in, minimum_amount_out, token_account_in, token_account_out, pk, owner, action
+        )
+    elif pool_type == "clmm":
+        zero_for_one = mint_in == pk.token_mint_0
+        # Use min_count=15: the on-chain program scans the deque to find the
+        # first initialized tick array. If the current array is uninitialized
+        # (or using bitmap extension), we give it plenty of room to find one.
+        tick_array_count = estimate_clmm_tick_array_count(pk, zero_for_one, amount_in, min_count=10)
+        return make_clmm_swap_instruction(
+            amount_in, minimum_amount_out, token_account_in, token_account_out,
+            pk, owner, zero_for_one, tick_array_count=tick_array_count,
+            bitmap=pk.tick_array_bitmap,
+        )
+    elif pool_type == "damm":
+        _ensure_meteora()
+        from unified_meteora import make_damm_swap_instruction
+        return make_damm_swap_instruction(
+            amount_in, minimum_amount_out, token_account_in, token_account_out, pk, owner, mint_in
+        )
+    elif pool_type == "damm_v2":
+        _ensure_damm_v2()
+        from unified_meteora_damm_v2 import make_damm_v2_swap_instruction
+        return make_damm_v2_swap_instruction(
+            amount_in, minimum_amount_out, token_account_in, token_account_out, pk, owner, mint_in
+        )
+    elif pool_type == "pump_swap":
+        _ensure_pump_swap()
+        from unified_pump_swap import make_pumpswap_swap_instruction
+        return make_pumpswap_swap_instruction(
+            amount_in, minimum_amount_out, token_account_in, token_account_out, pk, owner, mint_in
+        )
+    elif pool_type == "dlmm":
+        from unified_dlmm import make_dlmm_swap_instruction
+        # Determine swap direction and gather addresses
+        swap_for_y = mint_in == pk.token_x_mint
+        # For a basic swap without real bin arrays, derive the expected bin array
+        from unified_dlmm import derive_bin_array, BN as _BN, bin_id_to_bin_array_index
+        bin_step = pk.pool_state['bin_step'] if pk.pool_state and 'bin_step' in pk.pool_state else 1
+        active_id = pk.pool_state['active_id'] if pk.pool_state and 'active_id' in pk.pool_state else 0
+        bin_arrays = []
+        # Include at least 4 bin arrays (2 on each side of active)
+        for offset in range(-2, 3):
+            ba_idx = bin_id_to_bin_array_index(_BN(active_id)) + _BN(offset)
+            try:
+                ba_addr = derive_bin_array(pk.address, ba_idx)
+                bin_arrays.append(ba_addr)
+            except:
+                pass
+        return make_dlmm_swap_instruction(
+            lb_pair=pk.address,
+            bin_array_bitmap_ext=None,
+            reserve_x=pk.reserve_x,
+            reserve_y=pk.reserve_y,
+            user_token_in=token_account_in,
+            user_token_out=token_account_out,
+            token_x_mint=pk.token_x_mint,
+            token_y_mint=pk.token_y_mint,
+            oracle=pk.oracle,
+            user=owner,
+            token_x_program=pk.token_x_program,
+            token_y_program=pk.token_y_program,
+            amount_in=amount_in,
+            min_amount_out=minimum_amount_out,
+            bin_array_pubkeys=bin_arrays,
+        )
+    raise ValueError(f"Unknown pool_type: {pool_type!r}")
+
+
+
+
+# =========================================================================
+# Flash-loan arbitrage (2-hop and 3-hop)
+# =========================================================================
+
+from solana.rpc.types import TxOpts
+from solders.compute_budget import set_compute_unit_limit, set_compute_unit_price  # type: ignore
+from solders.message import MessageV0  # type: ignore
+from solders.transaction import VersionedTransaction  # type: ignore
+from spl.token.instructions import create_associated_token_account, get_associated_token_address
+
+def run_flash_loan_arbitrage(
+    pool_id: str,
+    borrow_amount: float = 0.1,
+    slippage: int = 1,
+    pool_type: str = "amm_v4",
+    borrow_mint: Pubkey = WSOL,
+    # ── Two-pool 2-hop support ──
+    pool_id_2: str = None,
+    pool_type_2: str = None,
+    # ── Hardcoded amount override ──
+    hardcoded_amount_out: float = 0.0,
+    # ── End-to-end trace correlation (purely additive, optional) ──
+    trace_mint: str = None,
+    # ── Interface's pre-trade estimate, purely for the printed trade log ──
+    interface_estimate: dict = None,
+) -> bool:
+    """
+    Execute a round-trip flash loan arbitrage across one or two pools.
+
+    With ONE pool (default): both swaps go through the same pool.
+    With TWO pools (pool_id_2 provided): swap 1 uses pool_1, swap 2 uses pool_2.
+
+    When `hardcoded_amount_out` is > 0, it acts as a FLOOR for how many
+    intermediate tokens pool 1 must produce (min_hop1_out = max(quote * slippage, hardcoded)).
+    Pool 2 always sells the FULL quoted hop1 output — matching the 3-hop
+    "sell everything" pattern so no tokens are left in the ATA.
+
+    Flow:
+      1. Borrow <borrow_mint> from JupLend
+      2. Swap borrow_mint -> other token   (Pool 1)
+      3. Swap other token -> borrow_mint   (Pool 2, or same Pool 1 if not given)
+      4. Repay JupLend (top up from wallet if needed)
+
+    Both hops are in a single atomic transaction.
+
+    Args:
+        pool_id: Pool 1 address (borrow_mint -> other).
+        borrow_amount: Amount of borrow_mint to borrow (display units, float).
+        slippage: Slippage tolerance in percent.
+        pool_type: Pool type for pool 1 ('amm_v4', 'cpmm', 'clmm', 'damm', 'dlmm').
+        borrow_mint: The mint to borrow (WSOL = SOL, or USDC_MINT).
+        pool_id_2: Pool 2 address (other -> borrow_mint). If None, pool_1 is reused.
+        pool_type_2: Pool type for pool 2. Defaults to pool_type if None and pool_id_2 is given.
+        hardcoded_amount_out: If > 0, use as a FLOOR for min_hop1_out (ensuring pool 1
+            produces at least this many intermediate tokens). Pool 2 sells the FULL
+            quoted hop1 output. Value in UI units, e.g. 15000 = 15,000 PINGU.
+        trace_mint: Optional mint address used purely for end-to-end trace logging
+            (see dex_common.log_trace) - lets a "tx_sent"/"tx_confirmed" log line be
+            correlated back to the same trade's Runner/Interface log lines by mint.
+            Has zero effect on trade logic if omitted.
+
+    Returns:
+        True if the transaction succeeded, False otherwise.
+    """
+    pool_type = pool_type.lower()
+    using_two_pools = pool_id_2 is not None
+    if pool_type_2 is None:
+        pool_type_2 = pool_type
+    else:
+        pool_type_2 = pool_type_2.lower()
+
+    borrow_decimals = _borrow_decimals(borrow_mint)
+    borrow_symbol = "SOL" if borrow_mint == WSOL else "USDC"
+
+    # ── Stage timing (perf_counter, monotonic - not wall clock) ────────────
+    # Records how long each phase actually takes on THIS run/environment,
+    # rather than asserting fixed numbers - RPC/network conditions vary too
+    # much for a hardcoded claim to mean anything. Printed as a breakdown at
+    # the end, right before the function returns.
+    _t0 = time.perf_counter()
+    _stage_times = {}
+
+    def _mark(stage_name: str):
+        _stage_times[stage_name] = time.perf_counter() - _t0
+
+    _p(f"\n  {'─' * 50}")
+    _p("  FLASH LOAN ARBITRAGE")
+    _p(f"  {'─' * 50}")
+    if not using_two_pools:
+        _p(f"  Pool:     {pool_id[:20]}... ({pool_type})")
+    else:
+        _p(f"  Pool 1 ({borrow_symbol}->other): {pool_id[:20]}... ({pool_type})")
+        _p(f"  Pool 2 (other->{borrow_symbol}): {pool_id_2[:20]}... ({pool_type_2})")
+    _p(f"  Borrow:   {borrow_amount} {borrow_symbol}")
+    _p(f"  Slippage: {slippage}%")
+    _p(f"  {'─' * 50}\n")
+    _print_interface_estimate(interface_estimate)
+
+    # ── 1. Fetch pool keys ─────────────────────────────────────
+    _p("1. Fetching pool keys...")
+
+    # Kick off the flash-loan-instruction fetch here already - it's fully
+    # independent of pool data (only needs borrow amount/mint/decimals/payer,
+    # all known at this point) so it can overlap with pool-key fetching +
+    # quoting below instead of waiting until after both finish. Joined right
+    # before it's needed in step 3.
+    payer = _config.payer_keypair
+    borrow_raw = int(borrow_amount * (10 ** borrow_decimals))
+    _fl_future = _IO_POOL.submit(
+        _call_flash_loan_ix_js, borrow_raw, str(payer.pubkey()), borrow_mint, borrow_decimals
+    )
+
+    if using_two_pools:
+        # Pool 1 and pool 2 keys don't depend on each other - fetch concurrently,
+        # each under its own rotated Helius key so they don't contend for one
+        # key's rate limit.
+        _pk1_future = _submit_rotated(fetch_pool_keys_generic, pool_type, pool_id)
+        _pk2_future = _submit_rotated(fetch_pool_keys_generic, pool_type_2, pool_id_2)
+        try:
+            pk1 = _pk1_future.result()
+        except ValueError as e:
+            _p(f"  ERROR: {e}")
+            return False
+        if pk1 is None:
+            _p(f"  ERROR: Could not fetch pool 1 keys. Is this a valid {pool_type} pool?")
+            return False
+        try:
+            pk2 = _pk2_future.result()
+        except ValueError as e:
+            _p(f"  ERROR: {e}")
+            return False
+        if pk2 is None:
+            _p(f"  ERROR: Could not fetch pool 2 keys. Is this a valid {pool_type_2} pool?")
+            return False
+    else:
+        try:
+            pk1 = fetch_pool_keys_generic(pool_type, pool_id)
+        except ValueError as e:
+            _p(f"  ERROR: {e}")
+            return False
+        if pk1 is None:
+            _p(f"  ERROR: Could not fetch pool 1 keys. Is this a valid {pool_type} pool?")
+            return False
+        pk2 = pk1
+
+    # Verify pool 1 contains borrow_mint
+    mints_1 = pool_mints_generic(pool_type, pk1)
+    if borrow_mint not in mints_1:
+        _p(f"  ERROR: Pool 1 must contain {borrow_symbol}. Got mints={mints_1}")
+        return False
+
+    # The other token (common between both pools)
+    other_mint = next(m for m in mints_1 if m != borrow_mint)
+    other_decimals = mint_decimals_generic(pool_type, pk1, other_mint)
+
+    # If using two pools, verify pool 2 also contains other_mint AND borrow_mint
+    if using_two_pools:
+        mints_2 = pool_mints_generic(pool_type_2, pk2)
+        if borrow_mint not in mints_2:
+            _p(f"  ERROR: Pool 2 must also contain {borrow_symbol}. Got mints={mints_2}")
+            return False
+        if other_mint not in mints_2:
+            _p(f"  ERROR: Pool 2 must contain the same intermediate token. "
+               f"Pool 1 shows other={other_mint}, Pool 2 has mints={mints_2}")
+            return False
+
+    # ── 2. Estimate round-trip ───────────────────────────────────
+    hops_label = "two pools" if using_two_pools else "same pool"
+    _p(f"2. Quoting round-trip ({borrow_symbol} -> other via pool 1, other -> {borrow_symbol} via pool 2 [{hops_label}])...")
+    try:
+        hop1_out, hop1_out_mint, hop1_out_dec = quote_hop_generic(pool_type, pk1, borrow_mint, borrow_amount)
+        hop2_out, hop2_out_mint, hop2_out_dec = quote_hop_generic(pool_type_2, pk2, hop1_out_mint, hop1_out)
+    except Exception as e:
+        _p(f"  ERROR quoting round-trip: {e}")
+        return False
+    _p(f"   Swap 1 ({borrow_symbol}->other) on pool 1: ~{hop1_out:.{other_decimals}f} other")
+    _p(f"   Swap 2 (other->{borrow_symbol}) on pool 2: ~{hop2_out:.{borrow_decimals}f} {borrow_symbol}")
+    _mark("pools_fetched_and_quoted")
+
+    # ── 3. Get flash loan instructions from Node.js ────────────
+    _p("3. Getting flash loan instructions...")
+    # payer/borrow_raw were already computed above; the fetch itself was
+    # already kicked off in parallel with pool-key fetching + quoting (step 1/2)
+    # above, so this just joins whichever finishes last.
+    try:
+        fl_result = _fl_future.result()
+    except Exception as e:
+        _p(f"  ERROR getting flash loan instructions: {e}")
+        return False
+
+    borrow_ix = _serialize_ix_from_json(fl_result["borrowIx"])
+    payback_ix = _serialize_ix_from_json(fl_result["paybackIx"])
+    payback_raw = fl_result["paybackRaw"]
+    payback_display = payback_raw / (10 ** borrow_decimals)
+    fee_bps = ((payback_raw / borrow_raw) - 1) * 10000
+
+    _p(f"   Borrow:  {borrow_amount} {borrow_symbol} ({borrow_raw} raw)")
+    _p(f"   Payback: {payback_display:.{borrow_decimals}f} {borrow_symbol} ({payback_raw} raw)")
+    _p(f"   Fee:     {fee_bps:.2f} bps\n")
+    _mark("flash_loan_ix_ready")
+
+    # ── 4. Analyze outcome ─────────────────────────────────────
+    _p("4. Analyzing outcome...")
+    # Warn if user has pre-existing balance in borrow ATA (could mask shortfall)
+    _check_ata = get_associated_token_address(
+        payer.pubkey(), borrow_mint, token_program_for_mint_generic(pool_type, pk1, borrow_mint)
+    )
+    try:
+        existing_borrow_bal = get_rr_client().get_token_account_balance(_check_ata).value.ui_amount or 0.0
+        if existing_borrow_bal > 0:
+            _p(f"   ⚠ Pre-existing {borrow_symbol} ATA balance detected: {existing_borrow_bal:.{borrow_decimals}f}")
+            _p(f"     This balance will be included in the flash loan repay - the arbitrage may "
+               f"succeed even with a shortfall, silently consuming your personal funds.  "
+               f"Consider transferring it out first.")
+    except Exception:
+        pass  # ATA might not exist yet
+
+    shortfall = payback_display - hop2_out
+    extra_needed = max(shortfall, 0)
+    profit = max(-shortfall, 0)
+
+    _p(f"   Returned:   {hop2_out:.{borrow_decimals}f} {borrow_symbol}")
+    _p(f"   Repayment:  {payback_display:.{borrow_decimals}f} {borrow_symbol}")
+    if extra_needed > 0:
+        _p(f"   ⚠ Shortfall: {extra_needed:.{borrow_decimals}f} {borrow_symbol} - "
+           "swap returns won't cover repayment. Transaction will fail on-chain.")
+    else:
+        _p(f"   ✅ Profit: {profit:.{borrow_decimals}f} {borrow_symbol}")
+    _p()
+
+    # ── 5. Build transaction ───────────────────────────────────
+    _p("5. Building transaction...")
+
+    # Resolve the OTHER mint's actual token program (SPL Token vs Token-2022)
+    # BEFORE deriving its ATA address below. get_associated_token_address()
+    # includes the token program in its seed derivation, so deriving with
+    # the (default legacy) program and then creating with the correct
+    # Token-2022 program produces two DIFFERENT addresses - the swap
+    # instructions below reference the (wrongly-derived) `other_ata`,
+    # which never actually gets created, producing:
+    #   AnchorError caused by account: user_token_out. AccountNotInitialized
+    # This is the same class of bug already fixed in unified_dlmm.py's
+    # buy()/sell(), just at the flash-loan-router layer instead.
+    #
+    # borrow_ata does NOT need this treatment: borrow_mint is always WSOL or
+    # USDC (see _borrow_decimals), and this wallet's ATA for both is a known,
+    # permanent, already-created account - see _known_static_ata(). No RPC
+    # existence check, no create instruction, ever, for this one.
+    other_token_program = token_program_for_mint_generic(pool_type, pk1, other_mint)
+
+    borrow_ata = _known_static_ata(borrow_mint)
+    other_ata = get_associated_token_address(payer.pubkey(), other_mint, other_token_program)
+    _p(f"   Borrow ATA ({borrow_symbol}): {borrow_ata}  (known/static - no check needed)")
+    _p(f"   Other ATA:     {other_ata}  (arbitrary token - always created fresh)")
+
+    # other_ata always needs creating: it's the intermediate/arbitrary token
+    # for THIS specific opportunity, which this wallet has never held before.
+    # No existence check - skipping straight to "always create" removes an
+    # RPC round trip that would always come back "doesn't exist" anyway.
+    _mark("ata_setup_done")
+
+    # Calculate amounts with slippage
+    slippage_adj = 1 - slippage / 100
+
+    # When hardcoded_amount_out > 0, use it as a FLOOR for min_hop1_out
+    # (ensuring pool 1 produces at least this much), but ALWAYS sell the full
+    # quoted hop1 output on pool 2 — matching the 3-hop "sell everything" pattern.
+    hardcoded_raw = int(hardcoded_amount_out * (10 ** other_decimals)) if hardcoded_amount_out > 0 else 0
+
+    if hardcoded_amount_out > 0:
+        _p(f"   Hardcoded intermediate floor: {hardcoded_amount_out} other")
+        _p(f"   (quoted hop1_out was {hop1_out:.{other_decimals}f} — using max(hardcoded, quoted) for hop2 sell)")
+        # Re-quote hop2 with the hardcoded amount for a better min_hop2_out
+        try:
+            hop2_out, hop2_out_mint, hop2_out_dec = quote_hop_generic(
+                pool_type_2, pk2, other_mint, max(hardcoded_amount_out, hop1_out)
+            )
+        except Exception:
+            pass  # keep original hop2_out
+        # min_hop1_out: use the larger of (quoted * slippage) vs hardcoded
+        min_hop1_out_raw_slipped = int(hop1_out * (10 ** other_decimals) * slippage_adj)
+        min_hop1_out = max(min_hop1_out_raw_slipped, hardcoded_raw)
+        # hop2_amount_in: use hardcoded as fallback when quote returns 0 or too small
+        quoted_hop2 = int(hop1_out * (10 ** other_decimals))
+        hop2_amount_in = max(quoted_hop2, hardcoded_raw)
+        if hop1_out <= 0 and hardcoded_amount_out > 0:
+            _p(f"   ⚠ Quote returned 0 — using hardcoded {hardcoded_amount_out} as hop2 sell amount")
+    else:
+        min_hop1_out = int(hop1_out * (10 ** other_decimals) * slippage_adj)
+        hop2_amount_in = int(hop1_out * (10 ** other_decimals))  # sell all quoted
+
+    min_hop2_out_raw_slipped = int(hop2_out * (10 ** borrow_decimals) * slippage_adj)
+
+    # ── Safety floor: never pass zero amounts (ZeroAmountSpecified error) ──
+    FLOOR_RAW = 1  # absolute minimum: 1 raw unit for any token
+    SOL_FLOOR_RAW = 1_000_000  # 0.001 SOL in lamports (9 decimals)
+    TOKEN_FLOOR_RAW = 1_000  # 0.000001 for 9-decimal tokens (PINGU)
+
+    if min_hop1_out < FLOOR_RAW:
+        _p(f"   ⚠ minHop1Out was {min_hop1_out}, flooring to {FLOOR_RAW}")
+        min_hop1_out = FLOOR_RAW
+    if hop2_amount_in < TOKEN_FLOOR_RAW:
+        _p(f"   ⚠ hop2AmountIn was {hop2_amount_in}, flooring to {TOKEN_FLOOR_RAW} (0.000001 token)")
+        hop2_amount_in = TOKEN_FLOOR_RAW
+    if borrow_mint == WSOL:
+        sol_floor = SOL_FLOOR_RAW  # 0.001 SOL
+        if min_hop2_out_raw_slipped < sol_floor:
+            _p(f"   ⚠ minHop2Out (SOL) was {min_hop2_out_raw_slipped}, flooring to {sol_floor} (0.001 SOL)")
+            min_hop2_out = sol_floor
+        else:
+            min_hop2_out = min_hop2_out_raw_slipped
+    elif min_hop2_out_raw_slipped < FLOOR_RAW:
+        _p(f"   ⚠ minHop2Out was {min_hop2_out_raw_slipped}, flooring to {FLOOR_RAW}")
+        min_hop2_out = FLOOR_RAW
+    else:
+        min_hop2_out = min_hop2_out_raw_slipped
+
+    _p(f"   minHop1Out:       {min_hop1_out}")
+    _p(f"   hop2AmountIn:     {hop2_amount_in}")
+    _p(f"   minHop2Out:       {min_hop2_out}")
+
+    # ── Assemble instructions ──────────────────────────────────
+    instructions = []
+
+    # Compute budget - bump for two pools (more instructions)
+    cu_limit = 600_000 if using_two_pools else 400_000
+    instructions.append(set_compute_unit_limit(cu_limit))
+    instructions.append(set_compute_unit_price(compute_unit_price_for(cu_limit)))
+
+    # borrow_ata is the known/static WSOL or USDC ATA - never created here.
+    # other_ata is always created fresh (see the comment where it's derived
+    # above) - no existence check, always add the instruction.
+    _p("   Creating other token ATA...")
+    instructions.append(
+        create_associated_token_account(payer.pubkey(), payer.pubkey(), other_mint, other_token_program)
+    )
+
+    # 1. Flash borrow - sends borrowed tokens to borrow_ata
+    instructions.append(borrow_ix)
+
+    # 2. Swap 1: borrow_mint -> other_mint via pool 1
+    # Templated (see ix_template_cache.py): repeat trades against this same
+    # pool reuse the cached account list and only patch amount_in/min_out -
+    # for pump_swap in particular this skips a whole Node-bridge RPC round
+    # trip. DLMM/CLMM are excluded inside the cache itself and always take
+    # the full fresh-build path, unaffected by this.
+    instructions.append(ix_template_cache.get_or_build_swap_instruction(
+        make_swap_instruction_generic,
+        pool_type, pk1, borrow_raw, min_hop1_out, borrow_ata, other_ata, payer.pubkey(), borrow_mint,
+    ))
+
+    # 3. Swap 2: other_mint -> borrow_mint via pool 2
+    instructions.append(ix_template_cache.get_or_build_swap_instruction(
+        make_swap_instruction_generic,
+        pool_type_2, pk2, hop2_amount_in, min_hop2_out, other_ata, borrow_ata, payer.pubkey(), other_mint,
+    ))
+
+    # 4. Check - shortfall means the tx will fail naturally (no wallet top-up)
+    if extra_needed > 0:
+        _p(f"   ⚠ Shortfall of {extra_needed:.{borrow_decimals}f} {borrow_symbol} - "
+              "swap returns won't cover repayment. Transaction will fail on-chain.")
+    else:
+        _p(f"   ✅ Profit: {profit:.{borrow_decimals}f} {borrow_symbol}")
+
+    # 5. Flash payback
+    instructions.append(payback_ix)
+
+    # 6. Jito tip (only if JITO_BLOCK_ENGINE_URL is configured) - deliberately
+    # the LAST instruction, inside this same atomic transaction, so the tip
+    # is only ever paid if the whole arbitrage (including repayment) actually
+    # succeeds. See _jito_tip_ix()'s docstring for why it isn't a separate tx.
+    _tip_ix = _jito_tip_ix(payer.pubkey())
+    if _tip_ix is not None:
+        instructions.append(_tip_ix)
+        _p(f"   Jito tip: {JITO_TIP_LAMPORTS} lamports ({JITO_TIP_LAMPORTS / 1e9:.9f} SOL) added to tx")
+
+    # ── 6. Compile and send ────────────────────────────────────
+    _p("6. Loading address lookup tables (from in-memory ALT_Tables.csv cache)...")
+    alt_accounts = load_alt_accounts()
+    lookup_tables = alt_accounts
+    if alt_accounts:
+        total_alt_addrs = sum(len(a.addresses) for a in alt_accounts)
+        _p(f"    {len(alt_accounts)} ALT(s) loaded ({total_alt_addrs} addresses total):")
+        for a in alt_accounts:
+            _p(f"      - {a.key} ({len(a.addresses)} addresses)")
+    else:
+        _p("    No ALT loaded - compiling without a lookup table.")
+    _mark("alt_loaded")
+
+    _p(f"\n7. Compiling transaction ({len(instructions)} instructions)...")
+
+    blockhash = get_cached_blockhash()  # background-refreshed; falls back to a fresh RPC call if the cache is cold/stale
+    _mark("blockhash_ready")
+
+    compiled_message = MessageV0.try_compile(
+        payer.pubkey(),
+        instructions,
+        lookup_tables,
+        blockhash,
+    )
+
+    txn = VersionedTransaction(compiled_message, [payer])
+    _mark("tx_compiled_and_signed")
+
+    # ── Tx diagnostics ──────────────────────────────────────────────
+    raw_txn_bytes = bytes(txn)
+    txn_size = len(raw_txn_bytes)
+    b64_size = len(base64.b64encode(raw_txn_bytes))
+
+    static_accounts = list(compiled_message.account_keys)
+    alt_resolved_count = 0
+    for lut in compiled_message.address_table_lookups:
+        alt_resolved_count += len(lut.writable_indexes) + len(lut.readonly_indexes)
+    total_accounts = len(static_accounts) + alt_resolved_count
+
+    alt_addr_set = {str(addr) for a in alt_accounts for addr in a.addresses}
+    alt_key_strs = {str(lut.account_key) for lut in compiled_message.address_table_lookups}
+    payer_str = str(payer.pubkey())
+    missing_from_alt = [
+        str(a) for a in static_accounts
+        if str(a) != payer_str and str(a) not in alt_key_strs and str(a) not in alt_addr_set
+    ]
+
+    total_alt_pool_addrs = sum(len(a.addresses) for a in alt_accounts)
+    _p("\n7b. Transaction diagnostics (exact, measured):")
+    _p(f"    Accounts forwarded (total):      {total_accounts}")
+    _p(f"      - Static (in message):         {len(static_accounts)}")
+    _p(f"      - Resolved via ALT lookup:      {alt_resolved_count}")
+    _p(f"    Accounts already in ALT table:   {alt_resolved_count} (of {total_alt_pool_addrs} total across {len(alt_accounts)} ALT(s))")
+    _p(f"    Exact transaction size:          {txn_size} bytes  (base64: {b64_size} chars)")
+    _p(f"    Solana hard limit:               1232 bytes")
+    if txn_size > 1232:
+        _p(f"    >>> OVER LIMIT by {txn_size - 1232} bytes <<<")
+    else:
+        _p(f"    Within limit ({1232 - txn_size} bytes to spare)")
+    if missing_from_alt:
+        _p(f"\n    Accounts NOT yet in the ALT - add these {len(missing_from_alt)} to shrink the tx:")
+        for a in missing_from_alt:
+            _p(f"      {a}")
+    _p()
+
+    _p("8. Sending transaction...")
+    try:
+        txn_sig, bundle_id = send_transaction_fast(txn)
+        _mark("tx_sent")
+        log_trace("executioner", "tx_sent", mint=trace_mint, signature=str(txn_sig), bundle_id=bundle_id)
+        _p(f"   Signature: {txn_sig}")
+        _p(f"   Sent via Jito Bundle: {bundle_id}")
+        _p(f"   Explorer: https://explorer.jito.wtf/bundle/{bundle_id}")
+    except Exception as e:
+        _p(f"   ERROR sending transaction: {e}")
+        return False
+
+    _p("9. Confirming...")
+    confirmed = confirm_txn(txn_sig)
+    _mark("tx_confirmed")
+    log_trace("executioner", "tx_confirmed", mint=trace_mint, confirmed=confirmed)
+
+    if confirmed:
+        _p(f"   Transaction confirmed: {txn_sig}")
+    else:
+        _p(f"   WARNING: Transaction may not be confirmed: {txn_sig}")
+
+    # ── 7. Report final balances ──────────────────────────────
+    _p("\n10. Final balances:")
+    try:
+        # Three independent read-only lookups - fetch concurrently under
+        # separate rotated keys rather than three sequential calls on one key.
+        _borrow_bal_future = _submit_rotated(lambda: _config.client.get_token_account_balance(borrow_ata))
+        _other_bal_future = _submit_rotated(lambda: _config.client.get_token_account_balance(other_ata))
+        _sol_bal_future = _submit_rotated(lambda: _config.client.get_balance(payer.pubkey()))
+        borrow_bal = _borrow_bal_future.result().value.ui_amount
+        other_bal = _other_bal_future.result().value.ui_amount
+        sol_bal = _sol_bal_future.result().value / 1e9
+        _p(f"   SOL native:       {sol_bal:.6f}")
+        _p(f"   {borrow_symbol} ATA:  {borrow_bal or 0:.6f}")
+        _p(f"   Other ATA:        {other_bal or 0:.6f}")
+    except Exception:
+        pass  # best-effort
+
+    _print_timing_breakdown(_stage_times)
+    return True
+
+
+def run_flash_loan_arbitrage_3hop(
+    pool_id_1: str,
+    pool_id_2: str,
+    pool_id_3: str,
+    borrow_amount: float = 0.1,
+    slippage: int = 1,
+    pool_type_1: str = "amm_v4",
+    pool_type_2: str = "amm_v4",
+    pool_type_3: str = "amm_v4",
+    borrow_mint: Pubkey = WSOL,
+    # ── End-to-end trace correlation (purely additive, optional) ──
+    trace_mint: str = None,
+    # ── Interface's pre-trade estimate, purely for the printed trade log ──
+    interface_estimate: dict = None,
+) -> bool:
+    """
+    Execute a 3-hop flash loan arbitrage - pure Python + JupLend via Node.js mini-script.
+
+    Flow for borrowing SOL:
+      1. Borrow SOL from JupLend
+      2. Swap SOL -> TOKEN_A      (pool 1)
+      3. Swap TOKEN_A -> USDC     (pool 2)
+      4. Swap USDC -> SOL         (pool 3)
+      5. Repay JupLend (top up from wallet if needed)
+
+    Flow for borrowing USDC:
+      1. Borrow USDC from JupLend
+      2. Swap USDC -> TOKEN_A     (pool 1)
+      3. Swap TOKEN_A -> SOL      (pool 2)
+      4. Swap SOL -> USDC         (pool 3)
+      5. Repay JupLend (top up from wallet if needed)
+
+    Args:
+        pool_id_1: Pool ID for the first hop (borrow_mint <-> TOKEN_A)
+        pool_id_2: Pool ID for the second hop (TOKEN_A <-> middle_mint)
+        pool_id_3: Pool ID for the third hop (middle_mint <-> borrow_mint)
+        borrow_amount: Amount of borrow_mint to borrow (float, display units).
+        slippage: Slippage tolerance in percent, applied per hop.
+        pool_type_1, pool_type_2, pool_type_3: 'amm_v4', 'cpmm', 'clmm',
+            'damm', or 'dlmm' - each hop's pool type independently.
+        borrow_mint: The mint to borrow (WSOL = SOL, or USDC_MINT).
+        trace_mint: Optional mint address used purely for end-to-end trace logging
+            (see dex_common.log_trace). Has zero effect on trade logic if omitted.
+
+    Returns:
+        True if the transaction succeeded, False otherwise.
+    """
+    pool_type_1, pool_type_2, pool_type_3 = pool_type_1.lower(), pool_type_2.lower(), pool_type_3.lower()
+    borrow_decimals = _borrow_decimals(borrow_mint)
+    borrow_symbol = "SOL" if borrow_mint == WSOL else "USDC"
+
+    # ── Stage timing (see run_flash_loan_arbitrage for rationale) ──────────
+    _t0 = time.perf_counter()
+    _stage_times = {}
+
+    def _mark(stage_name: str):
+        _stage_times[stage_name] = time.perf_counter() - _t0
+
+    # Determine the three-hop route based on borrow_mint:
+    # SOL borrow:  borrow_mint(SOL) -> TOKEN_A -> USDC -> borrow_mint(SOL)
+    # USDC borrow: borrow_mint(USDC) -> TOKEN_A -> SOL -> borrow_mint(USDC)
+    if borrow_mint == WSOL:
+        middle_mint = USDC_MINT
+        middle_symbol = "USDC"
+        mid_dec = 6
+    else:
+        middle_mint = WSOL
+        middle_symbol = "SOL"
+        mid_dec = 9
+
+    _p(f"\n  {'─' * 50}")
+    _p("  FLASH LOAN ARBITRAGE - 3 HOP")
+    _p(f"  {'─' * 50}")
+    _p(f"  Route: {borrow_symbol} -> TOKEN_A -> {middle_symbol} -> {borrow_symbol}")
+    _p(f"  Pool 1: {pool_id_1[:20]}... ({pool_type_1})")
+    _p(f"  Pool 2: {pool_id_2[:20]}... ({pool_type_2})")
+    _p(f"  Pool 3: {pool_id_3[:20]}... ({pool_type_3})")
+    _p(f"  Borrow:   {borrow_amount} {borrow_symbol}")
+    _p(f"  Slippage: {slippage}% per hop")
+    _p(f"  {'─' * 50}\n")
+    _print_interface_estimate(interface_estimate)
+
+    # ── 1. Fetch pool keys ─────────────────────────────────────
+    _p("1. Fetching pool keys...")
+    # Also kick off the flash-loan-instruction fetch here already - it's fully
+    # independent of pool data (only needs borrow amount/mint/decimals/payer,
+    # already known via borrow_decimals/borrow_symbol above) so it overlaps
+    # with pool-key fetching + quoting below. Joined right before use in step 4.
+    payer = _config.payer_keypair
+    borrow_raw = int(borrow_amount * (10 ** borrow_decimals))
+    _fl_future = _IO_POOL.submit(
+        _call_flash_loan_ix_js, borrow_raw, str(payer.pubkey()), borrow_mint, borrow_decimals
+    )
+
+    # The three pools don't depend on each other - fetch concurrently, each
+    # under its own rotated Helius key.
+    _pk1_future = _submit_rotated(fetch_pool_keys_generic, pool_type_1, pool_id_1)
+    _pk2_future = _submit_rotated(fetch_pool_keys_generic, pool_type_2, pool_id_2)
+    _pk3_future = _submit_rotated(fetch_pool_keys_generic, pool_type_3, pool_id_3)
+    try:
+        pk1 = _pk1_future.result()
+        if pk1 is None:
+            _p(f"  ERROR: Could not fetch pool 1 keys. Is this a valid {pool_type_1} pool?")
+            return False
+        pk2 = _pk2_future.result()
+        if pk2 is None:
+            _p(f"  ERROR: Could not fetch pool 2 keys. Is this a valid {pool_type_2} pool?")
+            return False
+        pk3 = _pk3_future.result()
+        if pk3 is None:
+            _p(f"  ERROR: Could not fetch pool 3 keys. Is this a valid {pool_type_3} pool?")
+            return False
+    except ValueError as e:
+        _p(f"  ERROR: {e}")
+        return False
+
+    # ── 2. Validate the chain ──────────────────────────────────
+    # Chain: borrow_mint -> TOKEN_A -> middle_mint -> borrow_mint
+    mints1 = pool_mints_generic(pool_type_1, pk1)
+    if borrow_mint not in mints1:
+        _p(f"  ERROR: Pool 1 must contain {borrow_symbol}. Got mints={mints1}")
+        return False
+    token_a_mint = next(m for m in mints1 if m != borrow_mint)
+    token_a_decimals = mint_decimals_generic(pool_type_1, pk1, token_a_mint)
+
+    mints2 = pool_mints_generic(pool_type_2, pk2)
+    if mints2 != {token_a_mint, middle_mint}:
+        _p(
+            f"  ERROR: Pool 2 must be the TOKEN_A-{middle_symbol} pair (TOKEN_A={token_a_mint}). "
+            f"Got mints={mints2}"
+        )
+        return False
+
+    mints3 = pool_mints_generic(pool_type_3, pk3)
+    if mints3 != {middle_mint, borrow_mint}:
+        _p(
+            f"  ERROR: Pool 3 must be the {middle_symbol}-{borrow_symbol} pair. "
+            f"Got mints={mints3}"
+        )
+        return False
+
+    _p(f"   TOKEN_A mint: {token_a_mint}")
+
+    # ── 3. Estimate the 3-hop round trip (no personal balance mixing) ─
+    # Only flash-loaned funds are used - user's personal balances are never touched.
+    _p(f"2. Estimating round-trip ({borrow_symbol}->A->{middle_symbol}->{borrow_symbol})...")
+    try:
+        hop1_out, hop1_out_mint, hop1_out_dec = quote_hop_generic(
+            pool_type_1, pk1, borrow_mint, borrow_amount
+        )
+        hop2_input_total = hop1_out   # only proceeds from hop 1
+        hop2_out, hop2_out_mint, hop2_out_dec = quote_hop_generic(
+            pool_type_2, pk2, token_a_mint, hop2_input_total
+        )
+        hop3_input_total = hop2_out   # only proceeds from hop 2
+        hop3_out, hop3_out_mint, hop3_out_dec = quote_hop_generic(
+            pool_type_3, pk3, middle_mint, hop3_input_total
+        )
+    except Exception as e:
+        _p(f"  ERROR estimating round-trip: {e}")
+        return False
+
+    _p(f"   Swap 1 ({borrow_symbol}->A):               ~{hop1_out:.{token_a_decimals}f} A")
+    _p(f"   Swap 2 (A->{middle_symbol}):              ~{hop2_out:.{mid_dec}f} {middle_symbol}")
+    _p(f"   Swap 3 ({middle_symbol}->{borrow_symbol}):              ~{hop3_out:.{borrow_decimals}f} {borrow_symbol}")
+    _mark("pools_fetched_and_quoted")
+
+    # ── 5. Get flash loan instructions from Node.js ─────────────
+    _p("4. Getting flash loan instructions...")
+    # payer/borrow_raw were already computed above; the fetch itself was
+    # already kicked off in parallel with pool-key fetching + quoting (steps
+    # 1-3 above), so this just joins whichever finishes last.
+    try:
+        fl_result = _fl_future.result()
+    except Exception as e:
+        _p(f"  ERROR getting flash loan instructions: {e}")
+        return False
+
+    borrow_ix = _serialize_ix_from_json(fl_result["borrowIx"])
+    payback_ix = _serialize_ix_from_json(fl_result["paybackIx"])
+    payback_raw = fl_result["paybackRaw"]
+    payback_display = payback_raw / (10 ** borrow_decimals)
+    fee_bps = ((payback_raw / borrow_raw) - 1) * 10000
+
+    _p(f"   Borrow:  {borrow_amount} {borrow_symbol} ({borrow_raw} raw)")
+    _p(f"   Payback: {payback_display:.{borrow_decimals}f} {borrow_symbol} ({payback_raw} raw)")
+    _p(f"   Fee:     {fee_bps:.2f} bps\n")
+    _mark("flash_loan_ix_ready")
+
+    # ── 6. Analyze outcome ────────────────────────────────────────
+    _p("5. Analyzing outcome...")
+    # Warn if user has pre-existing balance in borrow ATA (could mask shortfall)
+    _check_ata = get_associated_token_address(
+        payer.pubkey(), borrow_mint, token_program_for_mint_generic(pool_type_1, pk1, borrow_mint)
+    )
+    try:
+        existing_borrow_bal = get_rr_client().get_token_account_balance(_check_ata).value.ui_amount or 0.0
+        if existing_borrow_bal > 0:
+            _p(f"   ⚠ Pre-existing {borrow_symbol} ATA balance detected: {existing_borrow_bal:.{borrow_decimals}f}")
+            _p(f"     This balance will be included in the flash loan repay - the arbitrage may "
+                  f"succeed even with a shortfall, silently consuming your personal funds.  "
+                  f"Consider transferring it out first.")
+    except Exception:
+        pass  # ATA might not exist yet
+
+    shortfall = payback_display - hop3_out
+    extra_needed = max(shortfall, 0)
+    profit = max(-shortfall, 0)
+
+    _p(f"   Returned:   {hop3_out:.{borrow_decimals}f} {borrow_symbol}")
+    _p(f"   Repayment:  {payback_display:.{borrow_decimals}f} {borrow_symbol}")
+    if extra_needed > 0:
+        _p(f"   ⚠ Shortfall: {extra_needed:.{borrow_decimals}f} {borrow_symbol} - "
+              "swap returns won't cover repayment. Transaction will fail on-chain.")
+    else:
+        _p(f"   ✅ Profit: {profit:.{borrow_decimals}f} {borrow_symbol}")
+    _p()
+
+    # ── 7. Build transaction ─────────────────────────────────────
+    _p("6. Building transaction...")
+
+    # TOKEN_A's actual token program (SPL Token vs Token-2022). Deriving an
+    # ATA address with the wrong program (or the get_associated_token_address
+    # default of legacy TOKEN_PROGRAM_ID) produces a DIFFERENT address than
+    # what actually gets created/referenced elsewhere - see the identical
+    # fix a few lines up in the 2-hop/0-hop function for the full explanation.
+    #
+    # borrow_ata and mid_ata do NOT need this treatment: borrow_mint and
+    # middle_mint are always {WSOL, USDC} between the two of them (see the
+    # route setup above), and this wallet's ATA for both is a known,
+    # permanent, already-created account - see _known_static_ata(). No RPC
+    # existence check, no create instruction, ever, for either of these two.
+    token_a_program = token_program_for_mint_generic(pool_type_1, pk1, token_a_mint)
+
+    borrow_ata = _known_static_ata(borrow_mint)
+    token_a_ata = get_associated_token_address(payer.pubkey(), token_a_mint, token_a_program)
+    mid_ata = _known_static_ata(middle_mint)
+    _p(f"   {borrow_symbol} ATA:  {borrow_ata}  (known/static - no check needed)")
+    _p(f"   TOKEN_A ATA: {token_a_ata}  (arbitrary token - always created fresh)")
+    _p(f"   {middle_symbol} ATA:  {mid_ata}  (known/static - no check needed)")
+
+    # token_a_ata always needs creating: it's the arbitrary/newly-migrated
+    # token for THIS specific opportunity, which this wallet has never held
+    # before. No existence check - skipping straight to "always create"
+    # removes an RPC round trip that would always come back "doesn't exist"
+    # anyway.
+    _mark("ata_setup_done")
+
+    # Calculate amounts with slippage (only flash-loaned funds - no personal balance mixing).
+    slippage_adj = 1 - slippage / 100
+    min_hop1_out = int(hop1_out * 10**token_a_decimals * slippage_adj)
+    hop2_amount_in = int(hop2_input_total * 10**token_a_decimals)   # all TOKEN_A from hop 1
+    min_hop2_out = int(hop2_out * (10 ** mid_dec) * slippage_adj)
+    hop3_amount_in = int(hop3_input_total * (10 ** mid_dec))        # all middle from hop 2
+    min_hop3_out = int(hop3_out * (10 ** borrow_decimals) * slippage_adj)
+
+    # ── Safety floor: never pass zero amounts (ZeroAmountSpecified error) ──
+    FLOOR_RAW = 1  # 1 raw unit minimum for any token
+    SOL_FLOOR_RAW = 1_000_000  # 0.001 SOL in lamports
+    MID_SOL_FLOOR = SOL_FLOOR_RAW if middle_mint == WSOL else FLOOR_RAW
+
+    if min_hop1_out < FLOOR_RAW:
+        _p(f"   ⚠ minHop1Out was {min_hop1_out}, flooring to {FLOOR_RAW}")
+        min_hop1_out = FLOOR_RAW
+    if hop2_amount_in < FLOOR_RAW:
+        _p(f"   ⚠ hop2AmountIn was {hop2_amount_in}, flooring to {FLOOR_RAW}")
+        hop2_amount_in = FLOOR_RAW
+    if min_hop2_out < MID_SOL_FLOOR:
+        _p(f"   ⚠ minHop2Out was {min_hop2_out}, flooring to {MID_SOL_FLOOR}")
+        min_hop2_out = MID_SOL_FLOOR
+    if hop3_amount_in < FLOOR_RAW:
+        _p(f"   ⚠ hop3AmountIn was {hop3_amount_in}, flooring to {FLOOR_RAW}")
+        hop3_amount_in = FLOOR_RAW
+    if borrow_mint == WSOL:
+        if min_hop3_out < SOL_FLOOR_RAW:
+            _p(f"   ⚠ minHop3Out (SOL) was {min_hop3_out}, flooring to {SOL_FLOOR_RAW} (0.001 SOL)")
+            min_hop3_out = SOL_FLOOR_RAW
+    elif min_hop3_out < FLOOR_RAW:
+        _p(f"   ⚠ minHop3Out was {min_hop3_out}, flooring to {FLOOR_RAW}")
+        min_hop3_out = FLOOR_RAW
+
+    _p(f"   minHop1Out (A):           {min_hop1_out}")
+    _p(f"   hop2AmountIn (A):         {hop2_amount_in}  (all from hop 1)")
+    _p(f"   minHop2Out ({middle_symbol}):       {min_hop2_out}")
+    _p(f"   hop3AmountIn({middle_symbol}):      {hop3_amount_in}  (all from hop 2)")
+    _p(f"   minHop3Out ({borrow_symbol}):       {min_hop3_out}")
+
+    # ── Assemble instructions ──────────────────────────────────────
+    instructions = []
+
+    # Compute budget - 3 swaps + flash loan
+    instructions.append(set_compute_unit_limit(600_000))
+    instructions.append(set_compute_unit_price(compute_unit_price_for(600_000)))
+
+    # borrow_ata and mid_ata are the known/static WSOL + USDC ATAs - never
+    # created here. token_a_ata is always created fresh (see the comment
+    # where it's derived above) - no existence check, always add the
+    # instruction.
+    _p("   Creating TOKEN_A ATA...")
+    instructions.append(
+        create_associated_token_account(payer.pubkey(), payer.pubkey(), token_a_mint, token_a_program)
+    )
+
+    # 1. Flash borrow - sends borrowed tokens to borrow_ata
+    instructions.append(borrow_ix)
+
+    # 2. Swap 1: borrow_mint -> TOKEN_A
+    # Templated - see the comment on the 2-hop path above for what this does
+    # and doesn't change (accounts only, never quoting; DLMM/CLMM untouched).
+    instructions.append(ix_template_cache.get_or_build_swap_instruction(
+        make_swap_instruction_generic,
+        pool_type_1, pk1, borrow_raw, min_hop1_out, borrow_ata, token_a_ata, payer.pubkey(), borrow_mint,
+    ))
+
+    # 3. Swap 2: TOKEN_A -> middle_mint
+    instructions.append(ix_template_cache.get_or_build_swap_instruction(
+        make_swap_instruction_generic,
+        pool_type_2, pk2, hop2_amount_in, min_hop2_out, token_a_ata, mid_ata, payer.pubkey(), token_a_mint,
+    ))
+
+    # 4. Swap 3: middle_mint -> borrow_mint
+    instructions.append(ix_template_cache.get_or_build_swap_instruction(
+        make_swap_instruction_generic,
+        pool_type_3, pk3, hop3_amount_in, min_hop3_out, mid_ata, borrow_ata, payer.pubkey(), middle_mint,
+    ))
+
+    # 5. Shortfall check - transaction fails naturally if swap returns can't cover repayment
+    if extra_needed > 0:
+        _p(f"   ⚠ Shortfall: {extra_needed:.{borrow_decimals}f} {borrow_symbol} - "
+              "swap returns won't cover repayment. Transaction will fail on-chain.")
+
+    # 6. Flash payback
+    instructions.append(payback_ix)
+
+    # 7. Jito tip (only if JITO_BLOCK_ENGINE_URL is configured) - see the
+    # identical comment on the 2-hop path above for why this is folded into
+    # the same atomic transaction rather than sent separately.
+    _tip_ix = _jito_tip_ix(payer.pubkey())
+    if _tip_ix is not None:
+        instructions.append(_tip_ix)
+        _p(f"   Jito tip: {JITO_TIP_LAMPORTS} lamports ({JITO_TIP_LAMPORTS / 1e9:.9f} SOL) added to tx")
+
+    # ── 8. Compile and send ─────────────────────────────────────────
+    _p("7. Loading address lookup tables (from in-memory ALT_Tables.csv cache)...")
+    alt_accounts = load_alt_accounts()
+    lookup_tables = alt_accounts
+    if alt_accounts:
+        total_alt_addrs = sum(len(a.addresses) for a in alt_accounts)
+        _p(f"    {len(alt_accounts)} ALT(s) loaded ({total_alt_addrs} addresses total):")
+        for a in alt_accounts:
+            _p(f"      - {a.key} ({len(a.addresses)} addresses)")
+    else:
+        _p("    No ALT loaded - compiling without a lookup table.")
+    _mark("alt_loaded")
+
+    _p(f"\n8. Compiling transaction ({len(instructions)} instructions)...")
+
+    blockhash = get_cached_blockhash()  # background-refreshed; falls back to a fresh RPC call if the cache is cold/stale
+    _mark("blockhash_ready")
+
+    compiled_message = MessageV0.try_compile(
+        payer.pubkey(),
+        instructions,
+        lookup_tables,
+        blockhash,
+    )
+
+    txn = VersionedTransaction(compiled_message, [payer])
+    _mark("tx_compiled_and_signed")
+
+    # ── Tx diagnostics ──────────────────────────────────────────────
+    raw_txn_bytes = bytes(txn)
+    txn_size = len(raw_txn_bytes)
+    b64_size = len(base64.b64encode(raw_txn_bytes))
+
+    static_accounts = list(compiled_message.account_keys)
+    alt_resolved_count = 0
+    for lut in compiled_message.address_table_lookups:
+        alt_resolved_count += len(lut.writable_indexes) + len(lut.readonly_indexes)
+    total_accounts = len(static_accounts) + alt_resolved_count
+
+    alt_addr_set = {str(addr) for a in alt_accounts for addr in a.addresses}
+    alt_key_strs = {str(lut.account_key) for lut in compiled_message.address_table_lookups}
+    payer_str = str(payer.pubkey())
+    missing_from_alt = [
+        str(a) for a in static_accounts
+        if str(a) != payer_str and str(a) not in alt_key_strs and str(a) not in alt_addr_set
+    ]
+
+    total_alt_pool_addrs = sum(len(a.addresses) for a in alt_accounts)
+    _p("\n8b. Transaction diagnostics (exact, measured):")
+    _p(f"    Accounts forwarded (total):      {total_accounts}")
+    _p(f"      - Static (in message):         {len(static_accounts)}")
+    _p(f"      - Resolved via ALT lookup:      {alt_resolved_count}")
+    _p(f"    Accounts already in ALT table:   {alt_resolved_count} (of {total_alt_pool_addrs} total across {len(alt_accounts)} ALT(s))")
+    _p(f"    Exact transaction size:          {txn_size} bytes  (base64: {b64_size} chars)")
+    _p(f"    Solana hard limit:               1232 bytes")
+    if txn_size > 1232:
+        _p(f"    >>> OVER LIMIT by {txn_size - 1232} bytes <<<")
+    else:
+        _p(f"    Within limit ({1232 - txn_size} bytes to spare)")
+    if missing_from_alt:
+        _p(f"\n    Accounts NOT yet in the ALT - add these {len(missing_from_alt)} to shrink the tx:")
+        for a in missing_from_alt:
+            _p(f"      {a}")
+    _p()
+
+    _p("9. Sending transaction...")
+    try:
+        txn_sig, bundle_id = send_transaction_fast(txn)
+        _mark("tx_sent")
+        log_trace("executioner", "tx_sent", mint=trace_mint, signature=str(txn_sig), bundle_id=bundle_id)
+        _p(f"   Signature: {txn_sig}")
+        _p(f"   Sent via Jito Bundle: {bundle_id}")
+        _p(f"   Explorer: https://explorer.jito.wtf/bundle/{bundle_id}")
+    except Exception as e:
+        _p(f"   ERROR sending transaction: {e}")
+        return False
+
+    _p("10. Confirming...")
+    confirmed = confirm_txn(txn_sig)
+    _mark("tx_confirmed")
+    log_trace("executioner", "tx_confirmed", mint=trace_mint, confirmed=confirmed)
+
+    if confirmed:
+        _p(f"   Transaction confirmed: {txn_sig}")
+    else:
+        _p(f"   WARNING: Transaction may not be confirmed: {txn_sig}")
+
+    # ── 9. Report final balances ────────────────────────────────────
+    _p("\n11. Final balances:")
+    try:
+        # Four independent read-only lookups - fetch concurrently under
+        # separate rotated keys rather than four sequential calls on one key.
+        _borrow_bal_future = _submit_rotated(lambda: _config.client.get_token_account_balance(borrow_ata))
+        _token_a_bal_future = _submit_rotated(lambda: _config.client.get_token_account_balance(token_a_ata))
+        _mid_bal_future = _submit_rotated(lambda: _config.client.get_token_account_balance(mid_ata))
+        _sol_bal_future = _submit_rotated(lambda: _config.client.get_balance(payer.pubkey()))
+        borrow_bal = _borrow_bal_future.result().value.ui_amount
+        token_a_bal = _token_a_bal_future.result().value.ui_amount
+        mid_bal = _mid_bal_future.result().value.ui_amount
+        sol_bal = _sol_bal_future.result().value / 1e9
+        _p(f"   SOL native:       {sol_bal:.6f}")
+        _p(f"   {borrow_symbol} ATA:  {borrow_bal or 0:.6f}")
+        _p(f"   TOKEN_A ATA:      {token_a_bal or 0:.6f}")
+        _p(f"   {middle_symbol} ATA:  {mid_bal or 0:.6f}")
+    except Exception:
+        pass  # best-effort
+
+    _print_timing_breakdown(_stage_times)
+    return True
+
+
+# =========================================================================
+# Module-level exports
+# =========================================================================
+
+__all__ = [
+    "fetch_pool_keys_generic", "pool_mints_generic", "mint_decimals_generic",
+    "token_program_for_mint_generic", "quote_hop_generic", "make_swap_instruction_generic",
+    "run_flash_loan_arbitrage", "run_flash_loan_arbitrage_3hop",
+    "send_transaction_fast",
+    "load_alt_account", "load_alt_accounts", "ALT_STATUS_PATH",
+    "_ensure_meteora", "_ensure_damm_v2", "_ensure_pump_swap",
+]
+
+
+if __name__ == "__main__":
+    print("=" * 60)
+    print("dex_router.py - cross-pool-type dispatch + flash-loan arbitrage")
+    print("=" * 60)
+    print()
+    print(f"  RPC endpoint:    {RPC}")
+    print(f"  Wallet address:  {_config.payer_keypair.pubkey()}")
+    print()
+    print("  Flash Loan Arbitrage (amm_v4 / cpmm / clmm / damm / damm_v2 / dlmm / pump_swap - mixable per hop):")
+    print("    run_flash_loan_arbitrage(pool_id, borrow_amount=0.1, slippage=1,")
+    print("                              pool_type='amm_v4')                              # 2 hop: SOL->USDC->SOL")
+    print("    run_flash_loan_arbitrage_3hop(pool_id_1, pool_id_2, pool_id_3,")
+    print("                                  borrow_amount=0.1, slippage=1,")
+    print("                                  pool_type_1='amm_v4', pool_type_2='clmm',")
+    print("                                  pool_type_3='cpmm')                          # 3 hop: SOL->A->USDC->SOL, any mix")
+    print()
+    print("  Generic dispatch:")
+    print("    fetch_pool_keys_generic(pool_type, pool_address)")
+    print("    quote_hop_generic(pool_type, pk, mint_in, amount_in)")
+    print("    make_swap_instruction_generic(pool_type, ...)")
+    print()
+    print("  Edit PRIV_KEY and RPC in dex_common.py before running trades.")
+    print("=" * 60)
